@@ -71,33 +71,19 @@ __device__ __forceinline__ void wait_cp_async_group() {
 
 template <int L2_PREFETCH = 128, int N_BYTES = 16>
 __device__ __forceinline__ void cp_async_cg_pred(const void* dst, const void* src, bool pred) {
+  const int src_bytes = pred ? N_BYTES : 0;
   if constexpr (L2_PREFETCH == 256) {
     asm volatile(
-        "{\n"
-        ".reg .pred p;\n"
-        "setp.ne.b32 p, %0, 0;\n"
-        // "@!p st.shared.v4.u32 [%1], {0, 0, 0, 0};\n"
-        "@p cp.async.cg.shared.global.L2::256B [%1], [%2], %3;\n"
-        "}\n" ::"r"((int)pred),
-        "l"(cvt_to_smem_addr(dst)), "l"(src), "n"(N_BYTES));
+        "cp.async.cg.shared.global.L2::256B [%0], [%1], %2, %3;\n" ::"r"((uint32_t)cvt_to_smem_addr(dst)),
+        "l"(src), "n"(N_BYTES), "r"(src_bytes));
   } else if constexpr (L2_PREFETCH == 128) {
     asm volatile(
-        "{\n"
-        ".reg .pred p;\n"
-        "setp.ne.b32 p, %0, 0;\n"
-        // "@!p st.shared.v4.u32 [%1], {0, 0, 0, 0};\n"
-        "@p cp.async.cg.shared.global.L2::128B [%1], [%2], %3;\n"
-        "}\n" ::"r"((int)pred),
-        "l"(cvt_to_smem_addr(dst)), "l"(src), "n"(N_BYTES));
+        "cp.async.cg.shared.global.L2::128B [%0], [%1], %2, %3;\n" ::"r"((uint32_t)cvt_to_smem_addr(dst)),
+        "l"(src), "n"(N_BYTES), "r"(src_bytes));
   } else if constexpr (L2_PREFETCH == 64) {
     asm volatile(
-        "{\n"
-        ".reg .pred p;\n"
-        "setp.ne.b32 p, %0, 0;\n"
-        // "@!p st.shared.v4.u32 [%1], {0, 0, 0, 0};\n"
-        "@p cp.async.cg.shared.global.L2::64B [%1], [%2], %3;\n"
-        "}\n" ::"r"((int)pred),
-        "l"(cvt_to_smem_addr(dst)), "l"(src), "n"(N_BYTES));
+        "cp.async.cg.shared.global.L2::64B [%0], [%1], %2, %3;\n" ::"r"((uint32_t)cvt_to_smem_addr(dst)),
+        "l"(src), "n"(N_BYTES), "r"(src_bytes));
   } else {
     static_assert(L2_PREFETCH == 256 || L2_PREFETCH == 128 || L2_PREFETCH == 64, "L2_PREFETCH: [256 or 128 or 64]");
   }

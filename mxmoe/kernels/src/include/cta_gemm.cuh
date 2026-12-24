@@ -26,10 +26,12 @@ __device__ __forceinline__ void cta_gemm_multistage_v2(  //
   constexpr int SMEM_SIZE_A = TileA::VEC_PER_ROW * TileA::TILE_ROW;
   constexpr int SMEM_SIZE_B = TileB::VEC_PER_ROW * TileB::TILE_ROW;
 
-  // allocate register frag
+  static_assert(WARP_ITER_K % 2 == 0, "Double-buffered FragAB requires even WARP_ITER_K");
+
+  // Double-buffered register frags (eliminates 100+ wasted registers when WARP_ITER_K == 8)
   FragC frag_c{};
-  FragA frag_a[WARP_ITER_K];
-  FragB frag_b[WARP_ITER_K];
+  FragA frag_a[2];
+  FragB frag_b[2];
 
   int main_loop = K / BK;
 
@@ -56,9 +58,9 @@ __device__ __forceinline__ void cta_gemm_multistage_v2(  //
     smem_st_iter_b = smem_base_b + smem_st_stage * SMEM_SIZE_B;
   };
 
-  auto load_frag = [&](int k) {
-    tile_a.load_frag(k, frag_a[k], smem_ld_iter_a);
-    tile_b.load_frag(k, frag_b[k], smem_ld_iter_b);
+  auto load_frag = [&](int k_step, int buf_idx) {
+    tile_a.load_frag(k_step, frag_a[buf_idx], smem_ld_iter_a);
+    tile_b.load_frag(k_step, frag_b[buf_idx], smem_ld_iter_b);
   };
 
   // 1. prologue
@@ -70,13 +72,15 @@ __device__ __forceinline__ void cta_gemm_multistage_v2(  //
   }
   wait_cp_async_group<STAGE - 2>();
   __syncthreads();
-  load_frag(0);
+  load_frag(0, 0);
 
   // 2. Mainloop
 #pragma unroll 1
   for (; main_loop > (-STAGE + 1); main_loop--) {
 #pragma unroll
     for (int k = 0; k < WARP_ITER_K; ++k) {
+      const int cur_buf = k & 1;
+      const int nxt_buf = (k + 1) & 1;
       int pre_frag_iter = (k + 1) % WARP_ITER_K;
       if (k == WARP_ITER_K - 1) {
         smem_ld_stage  = (smem_ld_stage + 1) % STAGE;
@@ -88,14 +92,14 @@ __device__ __forceinline__ void cta_gemm_multistage_v2(  //
         __syncthreads();
       }
 
-      load_frag(pre_frag_iter);
+      load_frag(pre_frag_iter, nxt_buf);
 
       if (k == 0) {
         load_smem();
         commit_cp_async_group();
       }
 
-      TileConfig::mma_compute(frag_c, frag_a[k], frag_b[k]);
+      TileConfig::mma_compute(frag_c, frag_a[cur_buf], frag_b[cur_buf]);
     }
   }
 
@@ -142,12 +146,14 @@ __device__ __forceinline__ void cta_gemm_multistage_qb_v2(  //
   static_assert(GSIZE % (TileConfig::mmaK * WARP_K) == 0 || GSIZE == -1, "GSIZE must be multiple of mmaK");
   static_assert(GSIZE >= BK || GSIZE == -1, "GSIZE >= BK is required for now");
 
-  // allocate register frag
+  static_assert(WARP_ITER_K % 2 == 0, "Double-buffered FragAB requires even WARP_ITER_K");
+
+  // Double-buffered register frags + single per-group QScale
   FragC frag_c{};
-  FragA frag_a[WARP_ITER_K];
-  FragB frag_b[WARP_ITER_K];
-  QFragB qfrag_b[WARP_ITER_K];
-  QScale r_sb[GSIZE != -1 ? WARP_ITER_K : 1];
+  FragA frag_a[2];
+  FragB frag_b[2];
+  QFragB qfrag_b[2];
+  QScale r_sb;
 
   int main_loop  = K / TileConfig::BK;
   int mma_iter_k = 0;
@@ -176,43 +182,28 @@ __device__ __forceinline__ void cta_gemm_multistage_qb_v2(  //
     tile_b.load_smem(smem_st_iter_b, main_loop > 0);
     if constexpr (GSIZE != -1) {
       bool scale_pred = (pre_ld_tile % G2S_GROUP_FETCH == 0) && (main_loop > 0);
-      // tile_b.load_scale_zp_smem_align(smem_st_iter_s, gmem_scale_zp, tidx, scale_pred);
-      tile_b.load_scale_zp_smem(smem_st_iter_s, gmem_scale_zp, tidx, scale_pred);
+      tile_b.load_scale_zp_smem_align(smem_st_iter_s, gmem_scale_zp, tidx, scale_pred);
       if (scale_pred) {
-        // advance gmem pointer of scale
         gmem_scale_zp += gmem_scale_step;
-        // advance smem pointer of scale
         pre_group      = (pre_group + 1) % STAGE;
         smem_st_iter_s = smem_scale_zp + pre_group * G2S_SCALE_SIZE;
       }
     }
-    // advance gmem pointer of tileAB
     tile_a.advance_gmem();
     tile_b.advance_gmem();
-    // advance smem pointer of tileAB
     smem_st_stage  = (smem_st_stage + 1) % STAGE;
     smem_st_iter_a = smem_base_a + smem_st_stage * SMEM_SIZE_A;
     smem_st_iter_b = smem_base_b + smem_st_stage * SMEM_SIZE_B;
     pre_ld_tile++;
   };
 
-  auto load_frag = [&](int k) {
-    tile_a.load_frag(k, frag_a[k], smem_ld_iter_a);
-    tile_b.load_frag(k, qfrag_b[k], smem_ld_iter_b);
-
-    if constexpr (GSIZE != -1) tile_b.load_frag_scale(r_sb[k], smem_ld_iter_s, lane, warp_x);
-
-    // // handle the case: GROUP_SIZE < BK
-    // if constexpr (G2S_SCALE_SIZE > CTA_SCALE_SIZE) {
-    //   if (mma_iter_k % GSIZE == 0) {
-    //     smem_ld_iter_s += CTA_SCALE_SIZE;
-    //   }
-    // }
+  auto load_frag = [&](int k_step, int buf_idx) {
+    tile_a.load_frag(k_step, frag_a[buf_idx], smem_ld_iter_a);
+    tile_b.load_frag(k_step, qfrag_b[buf_idx], smem_ld_iter_b);
     mma_iter_k += TileConfig::mmaK * WARP_K;
   };
 
   // 1. prologue
-  // if constexpr (GSIZE == -1) tile_b.load_scale_zp_smem_align(smem_scale_zp, gmem_scale_zp, tidx, true);
   if constexpr (GSIZE == -1) tile_b.load_scale_zp_smem(smem_scale_zp, gmem_scale_zp, tidx, true);
 #pragma unroll
   for (auto i = 0; i < STAGE - 1; i++) {
@@ -223,20 +214,9 @@ __device__ __forceinline__ void cta_gemm_multistage_qb_v2(  //
   wait_cp_async_group<STAGE - 2>();
   __syncthreads();
 
-  load_frag(0);
-  if constexpr (GSIZE == -1) tile_b.load_frag_scale(r_sb[0], smem_scale_zp, lane, warp_x);
-  TileB::dequant_frag(frag_b[0], qfrag_b[0], r_sb[0]);
-
-  // if (lane == 0 && warp_x == 0 && warp_y == 0 && warp_z == 0) {
-  //   printf("smem_scale_zp:\n");
-  //   for (auto i = 0; i < TileB::G2S_SCALE_SIZE; i++) {
-  //     printf("%-9.3f, ", float(smem_scale_zp[i]));
-  //   }
-  //   printf("\n");
-  // }
-  // print_frag<TileConfig, 16, 16>(frag_a[0][0], 0, 0, 0, 0, 0, "frag_a");
-  // print_frag<TileConfig, 16, 8, uint16_t>(qfrag_b[0][0], 0, 0, 0, 0, 0, "qfrag_b");
-  // print_frag<TileConfig>(frag_b[0][0], 0, 0, 0, 0, 0, "frag_b");
+  tile_b.load_frag_scale(r_sb, smem_ld_iter_s, lane, warp_x);
+  load_frag(0, 0);
+  TileB::dequant_frag(frag_b[0], qfrag_b[0], r_sb);
 
   // 2. Mainloop
 #pragma unroll 1
@@ -245,10 +225,11 @@ __device__ __forceinline__ void cta_gemm_multistage_qb_v2(  //
     commit_cp_async_group();
 #pragma unroll
     for (int k = 0; k < WARP_ITER_K; k++) {
+      const int cur_buf = k & 1;
+      const int nxt_buf = (k + 1) & 1;
       int pre_frag_iter = (k + 1) % WARP_ITER_K;
 
       if (k == WARP_ITER_K - 1) {
-        // switch pre-load stage
         smem_ld_stage  = (smem_ld_stage + 1) % STAGE;
         smem_ld_iter_a = smem_base_a + smem_ld_stage * SMEM_SIZE_A;
         smem_ld_iter_b = smem_base_b + smem_ld_stage * SMEM_SIZE_B;
@@ -262,19 +243,14 @@ __device__ __forceinline__ void cta_gemm_multistage_qb_v2(  //
         tile_b.reset_frag_offset();
         wait_cp_async_group<STAGE - 2>();
         __syncthreads();
+        if constexpr (GSIZE != -1) {
+          tile_b.load_frag_scale(r_sb, smem_ld_iter_s, lane, warp_x);
+        }
       }
 
-      // pre-load frag
-      load_frag(pre_frag_iter);
-
-      TileConfig::mma_compute(frag_c, frag_a[k], frag_b[k]);
-
-      // pre-dequant
-      if constexpr (GSIZE == -1) {
-        TileB::dequant_frag(frag_b[pre_frag_iter], qfrag_b[pre_frag_iter], r_sb[0]);
-      } else {
-        TileB::dequant_frag(frag_b[pre_frag_iter], qfrag_b[pre_frag_iter], r_sb[pre_frag_iter]);
-      }
+      load_frag(pre_frag_iter, nxt_buf);
+      TileConfig::mma_compute(frag_c, frag_a[cur_buf], frag_b[cur_buf]);
+      TileB::dequant_frag(frag_b[nxt_buf], qfrag_b[nxt_buf], r_sb);
     }
   }
 
@@ -319,15 +295,16 @@ __device__ __forceinline__ void cta_gemm_wxa16g128(         //
   static_assert(GSIZE % (TileConfig::mmaK * WARP_K) == 0 || GSIZE == -1, "GSIZE must be multiple of mmaK");
   static_assert(GSIZE == BK || GSIZE == 128, "GSIZE == BK is required for now");
 
-  // allocate register frag
+  static_assert(WARP_ITER_K % 2 == 0, "Double-buffered FragAB requires even WARP_ITER_K");
+
+  // Double-buffered register frags + single per-group QScale + async cp.async scale prefetch
   FragC frag_c{};
-  FragA frag_a[WARP_ITER_K];
-  FragB frag_b[WARP_ITER_K];
-  QFragB qfrag_b[WARP_ITER_K];
-  QScale r_sb[WARP_ITER_K];
+  FragA frag_a[2];
+  FragB frag_b[2];
+  QFragB qfrag_b[2];
+  QScale r_sb;
 
   int main_loop  = K / TileConfig::BK;
-  // int mma_iter_k = 0;
 
   uint4* smem_base_a = reinterpret_cast<uint4*>(smem);
   uint4* smem_base_b = reinterpret_cast<uint4*>(smem + STAGE * SMEM_SIZE_A * 16);
@@ -348,8 +325,7 @@ __device__ __forceinline__ void cta_gemm_wxa16g128(         //
   auto load_smem = [&]() {
     tile_a.load_smem(smem_st_iter_a, main_loop > 0);
     tile_b.load_smem(smem_st_iter_b, main_loop > 0);
-    // tile_b.load_scale_zp_smem_align(smem_st_iter_s, gmem_scale_zp, tidx, main_loop > 0);
-    tile_b.load_scale_zp_smem(smem_st_iter_s, gmem_scale_zp, tidx, main_loop > 0);
+    tile_b.load_scale_zp_smem_align(smem_st_iter_s, gmem_scale_zp, tidx, main_loop > 0);
 
     // advance gmem pointer of `tileAB` and `scale`
     gmem_scale_zp += gmem_scale_step;
@@ -363,10 +339,9 @@ __device__ __forceinline__ void cta_gemm_wxa16g128(         //
     smem_st_iter_s = smem_scale_zp + smem_st_stage * G2S_SCALE_SIZE;
   };
 
-  auto load_frag = [&](int k) {
-    tile_a.load_frag(k, frag_a[k], smem_ld_iter_a);
-    tile_b.load_frag(k, qfrag_b[k], smem_ld_iter_b);
-    tile_b.load_frag_scale(r_sb[k], smem_ld_iter_s, lane, warp_x);
+  auto load_frag = [&](int k_step, int buf_idx) {
+    tile_a.load_frag(k_step, frag_a[buf_idx], smem_ld_iter_a);
+    tile_b.load_frag(k_step, qfrag_b[buf_idx], smem_ld_iter_b);
   };
 
   // 1. prologue
@@ -379,8 +354,9 @@ __device__ __forceinline__ void cta_gemm_wxa16g128(         //
   wait_cp_async_group<STAGE - 2>();
   __syncthreads();
 
-  load_frag(0);
-  TileB::dequant_frag(frag_b[0], qfrag_b[0], r_sb[0]);
+  tile_b.load_frag_scale(r_sb, smem_ld_iter_s, lane, warp_x);
+  load_frag(0, 0);
+  TileB::dequant_frag(frag_b[0], qfrag_b[0], r_sb);
 
   // 2. Mainloop
 #pragma unroll 1
@@ -389,6 +365,8 @@ __device__ __forceinline__ void cta_gemm_wxa16g128(         //
     commit_cp_async_group();
 #pragma unroll
     for (int k = 0; k < WARP_ITER_K; k++) {
+      const int cur_buf = k & 1;
+      const int nxt_buf = (k + 1) & 1;
       int pre_frag_iter = (k + 1) % WARP_ITER_K;
 
       if (k == WARP_ITER_K - 1) {
@@ -401,15 +379,16 @@ __device__ __forceinline__ void cta_gemm_wxa16g128(         //
         tile_b.reset_frag_offset();
         wait_cp_async_group<STAGE - 2>();
         __syncthreads();
+        tile_b.load_frag_scale(r_sb, smem_ld_iter_s, lane, warp_x);
       }
 
       // pre-load frag
-      load_frag(pre_frag_iter);
+      load_frag(pre_frag_iter, nxt_buf);
 
-      TileConfig::mma_compute(frag_c, frag_a[k], frag_b[k]);
+      TileConfig::mma_compute(frag_c, frag_a[cur_buf], frag_b[cur_buf]);
 
       // pre-dequant
-      TileB::dequant_frag(frag_b[pre_frag_iter], qfrag_b[pre_frag_iter], r_sb[pre_frag_iter]);
+      TileB::dequant_frag(frag_b[nxt_buf], qfrag_b[nxt_buf], r_sb);
     }
   }
 
@@ -682,19 +661,17 @@ __device__ __forceinline__ void cta_gemm_w4a4g128(          //
     // tile_b.load_scale_zp_smem_align(smem_st_iter_sb, scale_b, tidx, scale_pred);
     tile_b.load_scale_zp_smem(smem_st_iter_sb, scale_b, tidx, scale_pred);
 
-    // advance gmem pointer of scale
+    // advance gmem pointer of scale & tileAB
     scale_a += gmem_scale_step_a;
     scale_b += gmem_scale_step_b;
-    // advance smem pointer of scale
-    smem_st_iter_sa = smem_scale_a + smem_st_stage * G2S_SCALE_SIZE_A;
-    smem_st_iter_sb = smem_scale_b + smem_st_stage * G2S_SCALE_SIZE_B;
-    // advance gmem pointer of tileAB
     tile_a.advance_gmem();
     tile_b.advance_gmem();
-    // advance smem pointer of tileAB
-    smem_st_stage  = (smem_st_stage + 1) % STAGE;
-    smem_st_iter_a = smem_base_a + smem_st_stage * SMEM_SIZE_A;
-    smem_st_iter_b = smem_base_b + smem_st_stage * SMEM_SIZE_B;
+    // advance smem pointer of tileAB & scale together
+    smem_st_stage   = (smem_st_stage + 1) % STAGE;
+    smem_st_iter_a  = smem_base_a + smem_st_stage * SMEM_SIZE_A;
+    smem_st_iter_b  = smem_base_b + smem_st_stage * SMEM_SIZE_B;
+    smem_st_iter_sa = smem_scale_a + smem_st_stage * G2S_SCALE_SIZE_A;
+    smem_st_iter_sb = smem_scale_b + smem_st_stage * G2S_SCALE_SIZE_B;
   };
 
   auto load_frag = [&](int k) {

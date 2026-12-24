@@ -207,9 +207,9 @@ struct GemmTileAGatherLoad : GemmTileA_<TA_, LAYOUT_A, TileConfig> {
       int logic_col = this->g2s_th_ld_col * Base::ELE_PER_VEC;
       int ld_off    = logic_row * this->leading + logic_col;
 
-      pred = pred && (logic_row < this->cta_MAX_LOGIC_ROW) && this->pred_guard;
+      bool row_pred = pred && (logic_row < this->cta_MAX_LOGIC_ROW) && this->pred_guard;
 
-      cp_async_cg_pred<Base::L2_PREFETCH>(smem + st_off, this->gmem_ptr + ld_off, pred);
+      cp_async_cg_pred<Base::L2_PREFETCH>(smem + st_off, this->gmem_ptr + ld_off, row_pred);
 
       st_off = Base::Smem::template advance_offset_by_row<Base::G2S_LD_ROW_PER_ITER, Base::VEC_PER_ROW>(st_off);
     }
@@ -250,9 +250,9 @@ struct GemmTileA : GemmTileA_<TA_, LAYOUT_A, TileConfig> {
       int logic_col = this->g2s_th_ld_col * Base::ELE_PER_VEC;
       int ld_off    = logic_row * this->leading + logic_col;
 
-      pred = pred && (logic_row < this->cta_MAX_LOGIC_ROW) && this->pred_guard;
+      bool row_pred = pred && (logic_row < this->cta_MAX_LOGIC_ROW) && this->pred_guard;
 
-      cp_async_cg_pred<Base::L2_PREFETCH>(smem + st_off, this->gmem_ptr + ld_off, pred);
+      cp_async_cg_pred<Base::L2_PREFETCH>(smem + st_off, this->gmem_ptr + ld_off, row_pred);
 
       st_off = Base::Smem::template advance_offset_by_row<Base::G2S_LD_ROW_PER_ITER, Base::VEC_PER_ROW>(st_off);
     }
@@ -449,7 +449,7 @@ struct GlobalTileC {
       half* smem_scale_b,                      //
       int lane, int warp_x, int warp_y         //
   ) {
-    auto col = lane % 4;
+    auto col = (lane % 4) * 2;
     auto row = lane / 4;
 
 #pragma unroll
@@ -487,10 +487,10 @@ struct GlobalTileC {
         // __int2half_rn(frag_c[frag_off][3]) * r_sa[i * 2 + 1] * r_sb[j * 2 +
         // 1];
 
-        frag_out[frag_off][0] += T(frag_in[frag_off][0]) * T(r_sa[i * 2] * r_sb[j * 2]);
-        frag_out[frag_off][1] += T(frag_in[frag_off][1]) * T(r_sa[i * 2] * r_sb[j * 2 + 1]);
-        frag_out[frag_off][2] += T(frag_in[frag_off][2]) * T(r_sa[i * 2 + 1] * r_sb[j * 2]);
-        frag_out[frag_off][3] += T(frag_in[frag_off][3]) * T(r_sa[i * 2 + 1] * r_sb[j * 2 + 1]);
+        frag_out[frag_off][0] += T(frag_in[frag_off][0]) * (T(r_sa[i * 2]) * T(r_sb[j * 2]));
+        frag_out[frag_off][1] += T(frag_in[frag_off][1]) * (T(r_sa[i * 2]) * T(r_sb[j * 2 + 1]));
+        frag_out[frag_off][2] += T(frag_in[frag_off][2]) * (T(r_sa[i * 2 + 1]) * T(r_sb[j * 2]));
+        frag_out[frag_off][3] += T(frag_in[frag_off][3]) * (T(r_sa[i * 2 + 1]) * T(r_sb[j * 2 + 1]));
       }
     }
   }
@@ -499,6 +499,7 @@ struct GlobalTileC {
   __device__ __forceinline__ void reduce_slicek(T (&frag)[WARP_FRAG_M * WARP_FRAG_N][TileConfig::FRAG_C_TH],
                                                 uint8_t* shmem, int lane, int warp_x, int warp_y, int warp_z) {
     if constexpr (WARP_K > 1) {
+      __syncthreads();
       // auto smem = reinterpret_cast<uint4*>(shmem);
       //     // reduce warp frag along k-dim
       //       constexpr int WARP_TILE_SIZE = WARP_TILE_M * WARP_TILE_N /
@@ -693,8 +694,10 @@ struct MmaInst {
     } else if constexpr (mmaM == 16 && mmaN == 8 && mmaK == 32) {
       if constexpr (std::is_same_v<T_INPUT, int8_t> && std::is_same_v<T_ACC, int32_t>) {
         mma_m16n8k32_s8s32(RC[0], RC[1], RC[2], RC[3], RA[0], RA[1], RA[2], RA[3], RB[0], RB[1]);
+#if COMPUTE_ARCH == 89
       } else if constexpr (std::is_same_v<T_INPUT, __nv_fp8_e4m3> && std::is_same_v<T_ACC, float>) {
         mma_m16n8k32_e4m3fp32(RC[0], RC[1], RC[2], RC[3], RA[0], RA[1], RA[2], RA[3], RB[0], RB[1]);
+#endif
       } else {
         static_assert(mmaM != mmaM, "not supported");
       }
@@ -733,7 +736,7 @@ struct QuantTileA {
   static constexpr int mmaK        = TileConfig::mmaK;
   static constexpr int WARP_TILE_M = TileConfig::WARP_TILE_M;
   static constexpr int WARP_TILE_K = TileConfig::WARP_TILE_K;
-  static constexpr int WARP_FRAG_M = TileConfig::WARP_FRAG_N;
+  static constexpr int WARP_FRAG_M = TileConfig::WARP_FRAG_M;
   static constexpr int FRAG_A_TH   = TileConfig::FRAG_A_TH;
 
   static constexpr int PACK_NUM       = QConfig::PACK_NUM;
@@ -833,7 +836,7 @@ struct QuantTileA {
         for (auto i = 0; i < CTA_SCALE_SIZE; i += CTA_SIZE) {
           auto off = i + tidx;
           if (off < CTA_SCALE_SIZE) {
-            smem[off + k * CTA_SCALE_SIZE] = gmem[off];
+            smem[off + k * CTA_SCALE_SIZE] = (off < cta_MAX_LOGIC_ROW) ? gmem[off] : __float2half(0.0f);
           }
         }
       }
@@ -862,9 +865,9 @@ struct QuantTileA {
       int logic_col = g2s_th_ld_col * ELE_PER_VEC;
       int ld_off    = logic_row * leading + logic_col;
 
-      pred = pred && (logic_row < cta_MAX_LOGIC_ROW) && pred_guard;
+      bool row_pred = pred && (logic_row < cta_MAX_LOGIC_ROW) && pred_guard;
 
-      cp_async_cg_pred<L2_PREFETCH>(smem + st_off, cta_A + ld_off, pred);
+      cp_async_cg_pred<L2_PREFETCH>(smem + st_off, cta_A + ld_off, row_pred);
 
       st_off = Smem::template advance_offset_by_row<G2S_LD_ROW_PER_ITER, VEC_PER_ROW>(st_off);
     }
@@ -1012,7 +1015,7 @@ struct QuantTileB {
     pred_guard = tidx < G2S_ACTIVE_THREADS;
   }
 
-  // assume scale_zp is half
+  // assume scale_zp is half (16-byte aligned)
   __device__ __forceinline__ void load_scale_zp_smem_align(half* smem, const half* scale_zp, int tidx, bool pred) {
 #pragma unroll
     for (auto k = 0; k < G2S_SCALE_SIZE / CTA_SCALE_SIZE; k++) {
@@ -1020,8 +1023,9 @@ struct QuantTileB {
 #pragma unroll
       for (int i = 0; i < CTA_SCALE_SIZE; i += CTA_SIZE * 8) {
         int off = i + tidx * 8;
-        pred &= off < CTA_SCALE_SIZE;
-        cp_async_cg_pred(smem + off + k * CTA_SCALE_SIZE, gmem + off, pred);
+        if (off < CTA_SCALE_SIZE) {
+          cp_async_cg_pred<64>(smem + off + k * CTA_SCALE_SIZE, gmem + off, pred);
+        }
       }
     }
   }
