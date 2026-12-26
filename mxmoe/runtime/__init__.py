@@ -11,6 +11,8 @@ from .ops import (
     qcfg_str_to_scheme_id,
     quantize_and_pack_weight,
     gptq_quantize_and_pack_batched,
+    gptaq_quantize_and_pack_weight,
+    gptaq_quantize_and_pack_batched,
     fake_quant_act_ref,
 )
 from .layer import MxMoEWorkspace, MxMoERuntimeLayer
@@ -27,6 +29,8 @@ __all__ = [
     "qcfg_str_to_scheme_id",
     "quantize_and_pack_weight",
     "gptq_quantize_and_pack_batched",
+    "gptaq_quantize_and_pack_weight",
+    "gptaq_quantize_and_pack_batched",
     "fake_quant_act_ref",
     "MxMoEWorkspace",
     "MxMoERuntimeLayer",

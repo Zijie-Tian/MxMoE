@@ -13,17 +13,26 @@ import torch
 import torch.nn.functional as F
 
 MXMOE_ROOT = Path(__file__).resolve().parents[1]
-PHASEMOE_ROOT = MXMOE_ROOT.parents[1]
-for p in (str(MXMOE_ROOT), str(PHASEMOE_ROOT / "scripts")):
-    if p not in sys.path:
-        sys.path.insert(0, p)
+# Keep the existing experiment location when running from a parent checkout.
+OUTPUT_ROOT = MXMOE_ROOT / "outputs" / "mxmoe_ds2_motivation"
+if MXMOE_ROOT.parent.name == "3rdparty":
+    OUTPUT_ROOT = MXMOE_ROOT.parents[1] / "outputs" / "mxmoe_ds2_motivation"
+if str(MXMOE_ROOT) not in sys.path:
+    sys.path.insert(0, str(MXMOE_ROOT))
 
+from mxmoe.quant.arch import (
+    capture_layer0_inputs,
+    fuse_and_rotate_model,
+    load_model_cpu,
+    load_wikitext2,
+    replay_layer_inplace,
+)
+from mxmoe.quant.pipeline import capture_layer_moe_dispatch
 from mxmoe.runtime import (
     MxMoERuntimeLayer,
     MxMoEWorkspace,
     load_mxmoe_runtime_ext,
 )
-import mxmoe_calib as calib
 
 
 def cosine_sim(a: torch.Tensor, b: torch.Tensor) -> float:
@@ -139,37 +148,43 @@ def main():
     parser.add_argument(
         "--qcfg-dir",
         type=Path,
-        default=PHASEMOE_ROOT / "outputs" / "mxmoe_ds2_motivation" / "runs" / "perf7_w5.0_bs4096",
+        default=OUTPUT_ROOT / "runs" / "perf7_w5.0_bs4096",
     )
     parser.add_argument(
         "--out-json",
         type=Path,
-        default=PHASEMOE_ROOT / "outputs" / "mxmoe_ds2_motivation" / "runtime_verification_ds2.json",
+        default=OUTPUT_ROOT / "runtime_verification_ds2.json",
+    )
+    parser.add_argument("--model-path", type=str, default=None)
+    parser.add_argument(
+        "--cache-dir",
+        type=Path,
+        default=OUTPUT_ROOT / "cache",
     )
     args = parser.parse_args()
 
     assert torch.cuda.is_available()
     dev = torch.device("cuda:0")
-    ext = load_mxmoe_runtime_ext()
+    load_mxmoe_runtime_ext()
     print(f"[Device] {torch.cuda.get_device_name(dev)}")
 
     # 1. Load DeepSeek-V2-Lite on CPU and apply exact offline Hadamard rotation (seed=42)
     print("[1/3] Loading DeepSeek-V2-Lite and applying offline Hadamard rotation (seed=42)...")
-    model, tokenizer, adapter = calib.load_model_cpu("ds2")
-    calib.fuse_and_rotate_model(model, adapter, seed=42, device=dev)
+    model, tokenizer, adapter = load_model_cpu("ds2", args.model_path)
+    fuse_and_rotate_model(model, adapter, seed=42, device=dev)
 
     # Capture real WikiText-2 hidden states entering Layer 1 MoE!
-    _, testenc = calib.load_wikitext2(tokenizer, "ds2", test_only=True)
+    _, testenc = load_wikitext2(tokenizer, "ds2", cache_dir=args.cache_dir, test_only=True)
     seq = testenc[:, :1024].cpu()
-    inps0, kw = calib.capture_layer0_inputs(model, [seq], dev)
+    inps0, kw = capture_layer0_inputs(model, [seq], dev)
     outs0 = torch.empty_like(inps0)
     layer0_gpu = model.model.layers[0].to(dev)
-    calib.replay_layer_inplace(layer0_gpu, inps0, outs0, kw)
+    replay_layer_inplace(layer0_gpu, inps0, outs0, kw)
     model.model.layers[0] = layer0_gpu.cpu()
 
     # Capture input & router topk entering Layer 1 MLP (first MoE layer)
     outs1 = torch.empty_like(outs0)
-    _, h_moe_raw, topk_idx_raw, topk_w_raw = calib.capture_layer_moe_dispatch(
+    _, h_moe_raw, topk_idx_raw, topk_w_raw = capture_layer_moe_dispatch(
         model, adapter, 1, outs0, outs1, kw, dev
     )[:4]
     layer1 = model.model.layers[1].to(dev)

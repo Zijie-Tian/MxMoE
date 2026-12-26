@@ -89,6 +89,42 @@ We explore the automated design of mixed-precision quantization scheme for MoE m
     python run_mxmoe_gg.py --model qwen2_moe --bs 8192 --layer 11 --qconfig <QCONFIG> --tile_config <TCONFIG>
     ```
 
+## Offline GPTQ and GPTAQ pipeline
+
+Run the following commands from the MxMoE checkout with the target CUDA device
+selected. The pipeline resolves `ds2` from `~/models/DeepSeek-V2-Lite` by default.
+Use `--model-path` to specify another checkpoint.
+
+```bash
+python -m mxmoe.quant.pipeline --model ds2 verify --nsamples 4 --seqlen 512
+python -m mxmoe.quant.pipeline --model ds2 --quant-method gptaq profile
+python -m mxmoe.quant.pipeline --model ds2 --quant-method gptaq calibrate_r --r 0.5 --wbits 5.0 --batch 4096
+```
+
+The first command checks one MoE layer. It compares batched GPTQ with the
+original implementation, tests GPTAQ with zero compensation and equal inputs,
+and checks the GPTAQ update against an FP64 reference. It also compares with
+NestMSQ when the sibling checkout is available. The other commands profile
+the model and evaluate packed weights using the MxMoE CUDA runtime. They
+default to 128 calibration sequences of 4096 tokens. Use `--solve-only` with
+`calibrate_r` to generate an allocation from existing profiles without loading
+the model. The solver uses SciPy HiGHS.
+
+`mxmoe.quant.pipeline` selects GPTQ by default. Passing `--quant-method gptaq`
+enables asymmetric calibration with `--gptaq-alpha 0.25` by default. To evaluate
+GPTAQ with an existing GPTQ allocation, also pass `--loss-quant-method gptq`
+to `calibrate_r`. Use separate `--out-root` directories when changing calibration
+data, seed, compensation strength, or column order to avoid reusing cached
+profiles from a different experiment. The original `mxmoe.quant.quant` commands
+and `mxmoe.quant.gptq.GPTQ` remain available.
+
+The single-linear GPTAQ implementation and the two-stage MoE solver are in
+[`gptaq.py`](mxmoe/quant/gptaq.py). [`batched_gptq.py`](mxmoe/quant/batched_gptq.py)
+contains the batched GPTQ baseline. The grouped DeepSeek-V2 fake-quantization
+helpers in [`fake_quant.py`](mxmoe/quant/fake_quant.py) require a PyTorch build
+with `torch._grouped_mm` and use BF16 matrix multiplication. The packed CUDA
+path uses [`mxmoe.runtime`](mxmoe/runtime) and its existing weight layout.
+
 ## 👀 Limitations
 
 ⚠️ MxMoE is mainly test on RTX-4090. The current implementation cannot fully utilize the performance of hopper and later GPU architectures.

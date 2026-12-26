@@ -9,7 +9,14 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from copy import deepcopy
-from enum import StrEnum
+try:
+    from enum import StrEnum
+except ImportError:  # Python 3.10
+    from enum import Enum
+
+    class StrEnum(str, Enum):
+        __str__ = str.__str__
+
 from functools import partial
 from tqdm import tqdm
 from torch import Tensor

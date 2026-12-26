@@ -469,3 +469,180 @@ def quantize_and_pack_weight(
 
     packed_b, scale_zp_b = ext.pack_int_weight(q_int_all, scale_all, zp_min_all, int(scheme_id))
     return packed_b, scale_zp_b, (Q.to(torch.float16) if not sym else Q)
+
+
+@torch.no_grad()
+def gptaq_quantize_and_pack_batched(
+    W_orig: torch.Tensor,
+    U: torch.Tensor,
+    P: Optional[torch.Tensor],
+    dead_mask: Optional[torch.Tensor],
+    scheme_id: int,
+    gptq_blocksize: int = 128,
+    perm: Optional[torch.Tensor] = None,
+    invperm: Optional[torch.Tensor] = None,
+    return_dequant: bool = False,
+) -> Tuple[List[Tuple[torch.Tensor, torch.Tensor]], Optional[torch.Tensor]]:
+    """Vectorized 3D Batched MoE-GPTAQ quantization + direct MxMoE GPU hardware bit-packing.
+
+    Existing `gptq_quantize_and_pack_batched` above is kept 100% unmodified.
+    When `P is None` (`alpha == 0.0`) and `perm is None`, produces bit-for-bit identical packed
+    `(qweight, qscale)` tensors to `gptq_quantize_and_pack_batched`.
+    When `return_dequant=True`, also returns `[B, N, K]` exact hardware-dequantized weights
+    (with FP16-rounded scales/zeros) for intra-layer Stage-B (`down_proj`) calibration.
+    """
+    assert W_orig.is_cuda and W_orig.dim() == 3, f"Expected 3D CUDA tensor [B, N, K], got {tuple(W_orig.shape)}"
+    B, N, K = W_orig.shape
+    sid = int(scheme_id)
+    if sid == SCHEME_FP16:
+        empty_s = torch.empty((0,), dtype=torch.float16, device=W_orig.device)
+        pairs = [(W_orig[b].to(torch.float16).contiguous(), empty_s) for b in range(B)]
+        deq = W_orig.to(torch.float16).float() if return_dequant else None
+        return pairs, deq
+
+    ext = load_mxmoe_runtime_ext()
+    w_bits, _, gsize, sym = SCHEME_SPECS[sid]
+    gs = K if gsize == -1 else gsize
+    assert K % gs == 0
+    n_group = K // gs
+    maxq = float((1 << w_bits) - 1)
+    qmin_code = -float(1 << (w_bits - 1)) if sym else 0.0
+    qmax_code = float((1 << (w_bits - 1)) - 1) if sym else maxq
+
+    def _find_qparams_3d(x_3d: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        zeros = torch.zeros((x_3d.shape[0], x_3d.shape[1]), dtype=torch.float32, device=x_3d.device)
+        xmin = torch.minimum(x_3d.amin(dim=-1), zeros)
+        xmax = torch.maximum(x_3d.amax(dim=-1), zeros)
+        if sym and w_bits == 2:
+            raw_scale = torch.maximum((-xmin) / 2.0, xmax)
+            raw_scale = torch.where(raw_scale == 0, torch.ones_like(raw_scale), raw_scale)
+            raw_zp_min = torch.zeros_like(raw_scale)
+            return raw_scale.to(torch.float16).float(), raw_zp_min.to(torch.float16).float()
+        if sym:
+            xmax = torch.maximum(xmin.abs(), xmax)
+            xmin = torch.where(xmin < 0, -xmax, xmin)
+        all_zero = (xmin == 0) & (xmax == 0)
+        xmin = torch.where(all_zero, torch.full_like(xmin, -1.0), xmin)
+        xmax = torch.where(all_zero, torch.full_like(xmax, 1.0), xmax)
+        raw_scale = (xmax - xmin) / maxq
+        if sym:
+            raw_zp_min = torch.zeros_like(raw_scale)
+        else:
+            zero_int = torch.round(-xmin / raw_scale)
+            raw_zp_min = -zero_int * raw_scale
+        return raw_scale.to(torch.float16).float(), raw_zp_min.to(torch.float16).float()
+
+    W = W_orig.float().clone()
+    if dead_mask is not None and dead_mask.any():
+        W = W.masked_fill(dead_mask.unsqueeze(1), 0.0)
+
+    q_int_all = torch.empty((B, N, K), dtype=torch.int32, device=W.device)
+    scale_all = torch.empty((B, N, n_group), dtype=torch.float32, device=W.device)
+    zp_min_all = torch.empty((B, N, n_group), dtype=torch.float32, device=W.device)
+    Q_deq = torch.empty((B, N, K), dtype=torch.float32, device=W.device) if return_dequant else None
+
+    if perm is None:
+        if gsize == -1:
+            s_cur, z_min_cur = _find_qparams_3d(W)
+            scale_all[:, :, 0] = s_cur
+            zp_min_all[:, :, 0] = z_min_cur
+        else:
+            assert gsize == gptq_blocksize == 128
+            s_cur = z_min_cur = None
+    else:
+        if gsize == -1:
+            s_cur, z_min_cur = _find_qparams_3d(W)
+            scale_all[:, :, 0] = s_cur
+            zp_min_all[:, :, 0] = z_min_cur
+        else:
+            for g in range(n_group):
+                sg, zg = _find_qparams_3d(W[:, :, g * gs : (g + 1) * gs])
+                scale_all[:, :, g] = sg
+                zp_min_all[:, :, g] = zg
+            s_cur = z_min_cur = None
+        W = torch.gather(W, 2, perm.unsqueeze(1).expand(-1, N, -1))
+
+    for g_idx, i1 in enumerate(range(0, K, gptq_blocksize)):
+        i2 = min(i1 + gptq_blocksize, K)
+        count = i2 - i1
+        W1 = W[:, :, i1:i2].clone()
+        Err1 = torch.empty_like(W1)
+        U1 = U[:, i1:i2, i1:i2]
+        P1 = P[:, i1:i2, i1:i2] if P is not None else None
+
+        if perm is None and gsize != -1:
+            s_cur, z_min_cur = _find_qparams_3d(W1)
+            scale_all[:, :, g_idx] = s_cur
+            zp_min_all[:, :, g_idx] = z_min_cur
+
+        safe_s = torch.where(s_cur == 0, torch.ones_like(s_cur), s_cur) if s_cur is not None else None
+        for i in range(count):
+            w_col = W1[:, :, i]
+            d = U1[:, i, i].unsqueeze(1)
+            if perm is not None and gsize != -1:
+                g_col = (perm[:, i1 + i] // gs).unsqueeze(1).expand(-1, N).unsqueeze(-1)
+                s_cur = torch.gather(scale_all, 2, g_col).squeeze(-1)
+                z_min_cur = torch.gather(zp_min_all, 2, g_col).squeeze(-1)
+                safe_s = torch.where(s_cur == 0, torch.ones_like(s_cur), s_cur)
+            assert s_cur is not None and z_min_cur is not None and safe_s is not None
+            q_code = torch.clamp(torch.round((w_col - z_min_cur) / safe_s), qmin_code, qmax_code)
+            q_int_all[:, :, i1 + i] = q_code.to(torch.int32)
+            q_deq = q_code * s_cur + z_min_cur
+            if Q_deq is not None:
+                Q_deq[:, :, i1 + i] = q_deq
+            err1 = (w_col - q_deq) / d
+            Err1[:, :, i] = err1
+            if i + 1 < count:
+                W1[:, :, i + 1 :] -= err1.unsqueeze(2) * U1[:, i, i + 1 :].unsqueeze(1)
+                if P1 is not None:
+                    W1[:, :, i + 1 :] += w_col.unsqueeze(2) * P1[:, i, i + 1 :].unsqueeze(1)
+
+        if i2 < K:
+            W[:, :, i2:] -= torch.bmm(Err1, U[:, i1:i2, i2:])
+            if P is not None:
+                W[:, :, i2:] += torch.bmm(W1, P[:, i1:i2, i2:])
+
+    del W
+    if invperm is not None:
+        q_int_all = torch.gather(q_int_all, 2, invperm.unsqueeze(1).expand(-1, N, -1)).contiguous()
+        if Q_deq is not None:
+            Q_deq = torch.gather(Q_deq, 2, invperm.unsqueeze(1).expand(-1, N, -1)).contiguous()
+
+    if Q_deq is not None and not sym:
+        Q_deq = Q_deq.to(torch.float16).float()
+
+    out_pairs: List[Tuple[torch.Tensor, torch.Tensor]] = []
+    for b in range(B):
+        pb, sb = ext.pack_int_weight(q_int_all[b], scale_all[b], zp_min_all[b], sid)
+        out_pairs.append((pb, sb))
+    return out_pairs, Q_deq
+
+
+@torch.no_grad()
+def gptaq_quantize_and_pack_weight(
+    weight: torch.Tensor,
+    scheme_id: int,
+    U: torch.Tensor,
+    P: Optional[torch.Tensor] = None,
+    dead_mask: Optional[torch.Tensor] = None,
+    gptq_blocksize: int = 128,
+    perm: Optional[torch.Tensor] = None,
+    invperm: Optional[torch.Tensor] = None,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """2D single-matrix convenience wrapper around `gptaq_quantize_and_pack_batched`."""
+    assert weight.is_cuda and weight.dim() == 2
+    pairs, deq = gptaq_quantize_and_pack_batched(
+        weight.unsqueeze(0),
+        U.unsqueeze(0) if U.dim() == 2 else U,
+        (P.unsqueeze(0) if P.dim() == 2 else P) if P is not None else None,
+        (dead_mask.unsqueeze(0) if dead_mask.dim() == 1 else dead_mask) if dead_mask is not None else None,
+        scheme_id=scheme_id,
+        gptq_blocksize=gptq_blocksize,
+        perm=(perm.unsqueeze(0) if perm.dim() == 1 else perm) if perm is not None else None,
+        invperm=(invperm.unsqueeze(0) if invperm.dim() == 1 else invperm) if invperm is not None else None,
+        return_dequant=True,
+    )
+    assert deq is not None
+    _, _, _, sym = SCHEME_SPECS[int(scheme_id)]
+    fq = deq[0].to(torch.float16) if (int(scheme_id) == SCHEME_FP16 or not sym) else deq[0]
+    return pairs[0][0], pairs[0][1], fq
